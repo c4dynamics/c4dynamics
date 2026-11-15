@@ -35,6 +35,15 @@ format:
         #show heading.where(level: 4): set text(size: 1.1em)
         #show heading: set text(hyphenate: false)
 
+        // A hat over a rotation matrix, \hat{[WB]}: Typst stretches the accent
+        // over the whole bracket; keep it a small hat centered over it, as
+        // MathJax draws it in Jupyter and the HTML docs.
+        #show math.accent: it => {
+          if it.accent == math.accent(none, "\u{302}").accent and it.size != 0.6em {
+            math.accent(it.base, it.accent, size: 0.6em)
+          } else { it }
+        }
+
         // Code cells and their printed output: Quarto renders them through
         // Skylighting(), one inline raw per token. This redefinition (the
         // header comes after Quarto's own) keeps them unjustified and shrinks
