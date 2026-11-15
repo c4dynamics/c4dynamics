@@ -43,14 +43,9 @@ RUN_NAMES = ('Euler EKF, gates off', 'IEKF, gates off', 'Euler EKF, gates on', '
 # =============================================================================
 # Attitude helpers
 # =============================================================================
-def geodesic_deg(R_true, R_est):
+def geodesic_deg(WB_true, WB_est):
     '''Angle of the rotation between two attitudes [deg].'''
-    return np.rad2deg(np.linalg.norm(logSO3(R_true.T @ R_est)))
-
-
-def euler_R(e):
-    '''Body-to-world rotation of an Euler-angle state (phi, theta, psi).'''
-    return dcm321(e.phi, e.theta, e.psi).T
+    return np.rad2deg(np.linalg.norm(logSO3(WB_true.T @ WB_est)))
 
 
 def P0block(sigAttDeg, sigBiasDegS):
@@ -130,14 +125,14 @@ def filter_setup(ekf_cfg, gyro_bias, g, sigma_sf=1.0, sigma_b0=1.0, sigma_bias=1
     return s
 
 
-def euler_filter(setup, R0, x_true0, sig0_deg, gates):
-    '''The Euler-angle EKF (``ekf_quad``): the true state ``x_true0`` except the attitude, which is ``R0``.
+def euler_filter(setup, WB0, x_true0, sig0_deg, gates):
+    '''The Euler-angle EKF (``ekf_quad``): the true state ``x_true0`` except the attitude, which is ``WB0``.
 
     ``gates=False`` sets its four innovation-gate thresholds to infinity.
     '''
     cfg = setup.ekf_cfg
     x0 = np.array(x_true0, dtype=float).copy()
-    x0[6:9] = np.deg2rad(dcm321euler(R0.T))                  # only the attitude is wrong
+    x0[6:9] = np.deg2rad(dcm321euler(WB0.T))                  # only the attitude is wrong
     P0 = cfg['P0'].copy()
     P0[6:9, 6:9] = np.deg2rad(max(sig0_deg, 2.0))**2 * np.eye(3)
     e = ekf_quad({n: float(v) for n, v in zip(STATE_NAMES, x0)}, P0, cfg['Q'],
@@ -148,9 +143,9 @@ def euler_filter(setup, R0, x_true0, sig0_deg, gates):
     return e
 
 
-def iekf_filter(setup, R0, sig0_deg):
-    '''The IEKF from attitude ``R0`` and zero bias (the gates are passed to each ``update``).'''
-    return iekf(R0=R0, b0=np.zeros(3), P0=P0block(max(sig0_deg, 2.0), setup.sigma_b0),
+def iekf_filter(setup, WB0, sig0_deg):
+    '''The IEKF from attitude ``WB0`` and zero bias (the gates are passed to each ``update``).'''
+    return iekf(WB0=WB0, b0=np.zeros(3), P0=P0block(max(sig0_deg, 2.0), setup.sigma_b0),
                 sigmaGyro=setup.ekf_cfg['gyro_std'], sigmaBias=setup.sigma_bias)
 
 
@@ -176,25 +171,25 @@ def iekf_step(f, setup, dt, gyro, acc, mag, gates):
         f.update(y=mag, ref=setup.mRef, Rmeas=setup.Rmag, gate=GATE_MAG if gates else None)
 
 
-def stored_euler_R(e):
+def stored_euler_WB(e):
     '''Stored attitudes (n, 3, 3) of a state with Euler angles phi, theta, psi (the plant or the Euler-angle EKF).'''
     phi, theta, psi = (e.data(v)[1] for v in ('phi', 'theta', 'psi'))
     return np.array([dcm321(a, b, c).T for a, b, c in zip(phi, theta, psi)])
 
 
-def geodesic_hist(R_true, R_est):
+def geodesic_hist(WB_true, WB_est):
     '''Geodesic attitude error [deg] at each sample, for (n, 3, 3) attitude histories.'''
-    return np.array([geodesic_deg(a, b) for a, b in zip(R_true, R_est)])
+    return np.array([geodesic_deg(a, b) for a, b in zip(WB_true, WB_est)])
 
 
-def euler_error(e, R_true):
+def euler_error(e, WB_true):
     '''Attitude error [deg] of the stored estimates of an Euler-angle EKF.'''
-    return geodesic_hist(R_true, stored_euler_R(e))
+    return geodesic_hist(WB_true, stored_euler_WB(e))
 
 
-def iekf_error(f, R_true):
+def iekf_error(f, WB_true):
     '''Attitude error [deg] of the stored estimates of an IEKF.'''
-    return geodesic_hist(R_true, f.stored_ROT()[1])
+    return geodesic_hist(WB_true, f.stored_WB()[1])
 
 
 # =============================================================================
@@ -222,7 +217,7 @@ def fly(config, setup, init_err_deg, init_axis, seed=7):
     * ``run.filters[name]``, ``name`` in ``RUN_NAMES``: the four filters; the gates-off
       IEKF also stores its ``nees``.
 
-    ``run.t``, ``run.Rtrue`` and ``run.err[name]`` (geodesic attitude error [deg])
+    ``run.t``, ``run.WB_true`` and ``run.err[name]`` (geodesic attitude error [deg])
     are computed from the stored data after the flight.
     '''
     assert config['quad']['g'] == setup.g, "filter_setup and the vehicle must use the same g"
@@ -267,8 +262,8 @@ def fly(config, setup, init_err_deg, init_axis, seed=7):
         iekf_on.store(t)
         # NEES on the TRUE error state (section 5.1): X itself is reset to zero after every update.
         f = iekf_off
-        R_true = dcm321(quad.phi, quad.theta, quad.psi).T
-        xerr = np.concatenate([logSO3(f.ROT.T @ R_true), setup.gyro_bias - f.b])
+        WB_true = dcm321(quad.phi, quad.theta, quad.psi).T
+        xerr = np.concatenate([logSO3(f.WB.T @ WB_true), setup.gyro_bias - f.b])
         try:
             f.nees = float(xerr @ np.linalg.solve(f.P, xerr))
         except np.linalg.LinAlgError:
@@ -279,14 +274,14 @@ def fly(config, setup, init_err_deg, init_axis, seed=7):
     np.random.seed(seed)
     rotor_speeds = np.full(4, np.sqrt(quad.T / (4 * quad.kT)))    # hover
     gyro, acc, mag, z_gps = measure(t_grid[0])
-    R_true = dcm321(quad.phi, quad.theta, quad.psi).T
+    WB_true = dcm321(quad.phi, quad.theta, quad.psi).T
 
     # --- all four filters start from the same wrong attitude ---
-    R0 = R_true @ expSO3(np.deg2rad(init_err_deg) * init_axis)
-    euler_off = euler_filter(setup, R0, quad.X, init_err_deg, gates=False)
-    euler_on = euler_filter(setup, R0, quad.X, init_err_deg, gates=True)
-    iekf_off = iekf_filter(setup, R0, init_err_deg)
-    iekf_on = iekf_filter(setup, R0, init_err_deg)
+    WB0 = WB_true @ expSO3(np.deg2rad(init_err_deg) * init_axis)
+    euler_off = euler_filter(setup, WB0, quad.X, init_err_deg, gates=False)
+    euler_on = euler_filter(setup, WB0, quad.X, init_err_deg, gates=True)
+    iekf_off = iekf_filter(setup, WB0, init_err_deg)
+    iekf_on = iekf_filter(setup, WB0, init_err_deg)
     store(t_grid[0], rotor_speeds)
 
     psi_d = phi_d = theta_d = 0.0
@@ -333,18 +328,18 @@ def fly(config, setup, init_err_deg, init_axis, seed=7):
         t_prev = t
 
     run = SimpleNamespace(
-        setup=setup, init_err_deg=init_err_deg, init_axis=init_axis, R0=R0,
+        setup=setup, init_err_deg=init_err_deg, init_axis=init_axis, WB0=WB0,
         quad=quad, imu=sensors.imu, mag=sensors.mag, gps=sensors.gps,
         filters={'Euler EKF, gates off': euler_off, 'IEKF, gates off': iekf_off,
                  'Euler EKF, gates on': euler_on, 'IEKF, gates on': iekf_on},
         plant_steps=plant_steps)
     # derived from the stored data
     run.t = quad.data('t')
-    run.Rtrue = stored_euler_R(quad)
-    run.err = {'Euler EKF, gates off': euler_error(euler_off, run.Rtrue),
-               'IEKF, gates off': iekf_error(iekf_off, run.Rtrue),
-               'Euler EKF, gates on': euler_error(euler_on, run.Rtrue),
-               'IEKF, gates on': iekf_error(iekf_on, run.Rtrue)}
+    run.WB_true = stored_euler_WB(quad)
+    run.err = {'Euler EKF, gates off': euler_error(euler_off, run.WB_true),
+               'IEKF, gates off': iekf_error(iekf_off, run.WB_true),
+               'Euler EKF, gates on': euler_error(euler_on, run.WB_true),
+               'IEKF, gates on': iekf_error(iekf_on, run.WB_true)}
 
     assert plant_steps == len(run.t) - 1, "the plant must advance exactly once per step"
     print(f"Flown and estimated in one pass: {plant_steps} plant steps at {1/dt:.0f} Hz, "
@@ -378,9 +373,9 @@ def replay(run, axis, err_deg, gates, T=10.0):
     s, t = run.setup, run.t
     n = int(np.searchsorted(t, T, side='right'))
     gyro, acc, w, mag, gps = stored_samples(run)
-    R0 = run.Rtrue[0] @ expSO3(np.deg2rad(err_deg) * np.asarray(axis, dtype=float))
-    e = euler_filter(s, R0, run.quad.data()[0, 1:], err_deg, gates)
-    f = iekf_filter(s, R0, err_deg)
+    WB0 = run.WB_true[0] @ expSO3(np.deg2rad(err_deg) * np.asarray(axis, dtype=float))
+    e = euler_filter(s, WB0, run.quad.data()[0, 1:], err_deg, gates)
+    f = iekf_filter(s, WB0, err_deg)
     e.store(t[0])
     f.store(t[0])
     for k in range(1, n):
@@ -391,7 +386,7 @@ def replay(run, axis, err_deg, gates, T=10.0):
         iekf_step(f, s, dt, gyro[k], acc[k], z_mag, gates)
         e.store(t[k])
         f.store(t[k])
-    return euler_error(e, run.Rtrue), iekf_error(f, run.Rtrue)
+    return euler_error(e, run.WB_true), iekf_error(f, run.WB_true)
 
 
 def convergence_time(err, t_axis, thresh=5.0):
@@ -424,8 +419,8 @@ def monte_carlo(run, sweeps, n_random_axes=5, seed=3, T=10.0):
                 tt = run.t[:len(eE)]
                 res['tE'].append(convergence_time(eE, tt)); res['tI'].append(convergence_time(eI, tt))
                 res['fE'].append(eE[-1]);                  res['fI'].append(eI[-1])
-                R0 = run.Rtrue[0] @ expSO3(np.deg2rad(err_deg) * ax_)
-                res['pitch0'].append(dcm321euler(R0.T)[1])
+                WB0 = run.WB_true[0] @ expSO3(np.deg2rad(err_deg) * ax_)
+                res['pitch0'].append(dcm321euler(WB0.T)[1])
             mc[(gates, err_deg)] = res
     return mc
 
@@ -433,21 +428,21 @@ def monte_carlo(run, sweeps, n_random_axes=5, seed=3, T=10.0):
 def gravity_only(run, seed=11):
     '''Gates-off IEKF replayed with a gravity-only accelerometer (no vehicle acceleration).
 
-    The accelerometer reads R_true^T g_ref g plus the same sensor noise;
+    The accelerometer reads WB_true^T g_ref g plus the same sensor noise;
     gyro and magnetometer samples are the stored ones. The filter stores its
     estimates; returns its attitude-error history [deg].
     '''
-    s, t, Rtrue = run.setup, run.t, run.Rtrue
+    s, t, WB_true = run.setup, run.t, run.WB_true
     gyro, _, _, mag, _ = stored_samples(run)
     rng = np.random.default_rng(seed)
-    f = iekf_filter(s, run.R0, run.init_err_deg)
+    f = iekf_filter(s, run.WB0, run.init_err_deg)
     f.store(t[0])
     for k in range(1, len(t)):
-        acc = Rtrue[k].T @ s.gRef * s.g + rng.normal(0, s.ekf_cfg['acc_std'], 3)
+        acc = WB_true[k].T @ s.gRef * s.g + rng.normal(0, s.ekf_cfg['acc_std'], 3)
         z_mag = np.array(mag[t[k]]) if t[k] in mag else None
         iekf_step(f, s, t[k] - t[k-1], gyro[k], acc, z_mag, gates=False)
         f.store(t[k])
-    return iekf_error(f, Rtrue)
+    return iekf_error(f, WB_true)
 
 
 # =============================================================================
@@ -512,23 +507,23 @@ def plot_iekf_cycle():
             ax.text((x0 + x1)/2 + dx, (y0 + y1)/2 + dy, label, fontsize=8, color='0.3', ha='center')
 
     nom, err = '#e7f0fd', '#fdf1e3'
-    ax.text(0.25, 0.97, 'nominal state  (ROT, b)', ha='center', fontsize=10.5, color=IEKF_COLOR, fontweight='bold')
+    ax.text(0.25, 0.97, 'nominal state  (WB, b)', ha='center', fontsize=10.5, color=IEKF_COLOR, fontweight='bold')
     ax.text(0.75, 0.97, 'error state  X = [dth; db]  and  P', ha='center', fontsize=10.5, color='#c0620a', fontweight='bold')
 
     box(0.25, 0.80, 0.42, 0.15, 'Predict (gyro = input)',
         r'$\hat\omega = \omega_{meas} - \hat b$' '\n'
-        r'$\hat R \leftarrow \hat R\,\exp(\hat\omega\,\Delta t)$,  $\hat b \leftarrow \hat b$', nom)
+        r'$\hat{[WB]} \leftarrow \hat{[WB]} \cdot \exp(\hat\omega \cdot \Delta t)$,  $\hat b \leftarrow \hat b$', nom)
     box(0.75, 0.80, 0.42, 0.15, 'Predict',
-        r'$F = [[\exp(-\hat\omega\Delta t),\ -I\Delta t],\ [0,\ I]]$  (no $\hat R$)' '\n'
-        r'$P \leftarrow FPF^T + Q$,   X stays 0', err)
+        r'$F = [[\exp(-\hat\omega \cdot \Delta t),\ -I \cdot \Delta t],\ [0,\ I]]$  (no $\hat{[WB]}$)' '\n'
+        r'$P \leftarrow F \cdot P \cdot F^T + Q$,   X stays 0', err)
     box(0.25, 0.52, 0.42, 0.17, 'Predicted measurement',
         r'$y = y_{raw}/\|y_{raw}\|$  (accel, mag)' '\n'
-        r'$\hat y = \hat R^T r$' '\n' r'$R_{meas}$ inflated if $\|y_{raw}\| \neq n_0$', nom)
+        r'$\hat y = \hat{[BW]} \cdot r$' '\n' r'$R_{meas}$ inflated if $\|y_{raw}\| \neq n_0$', nom)
     box(0.75, 0.52, 0.42, 0.17, 'Update',
-        r'$H = [\,[\hat y]_\times\ \ 0\,]$,  $K = PH^T(HPH^T+R_{meas})^{-1}$' '\n'
-        r'X = $K\,(y-\hat y)$  (optional NIS gate)' '\n' r'$P \leftarrow$ Joseph form', err)
+        r'$H = [\,[\hat y]_\times\ \ 0\,]$,  $K = P \cdot H^T \cdot (H \cdot P \cdot H^T+R_{meas})^{-1}$' '\n'
+        r'X = $K \cdot (y-\hat y)$  (optional NIS gate)' '\n' r'$P \leftarrow$ Joseph form', err)
     box(0.25, 0.21, 0.42, 0.15, 'Inject',
-        r'$\hat R \leftarrow \hat R\,\exp(\delta\theta)$' '\n' r'$\hat b \leftarrow \hat b + \delta b$', nom)
+        r'$\hat{[WB]} \leftarrow \hat{[WB]} \cdot \exp(\delta\theta)$' '\n' r'$\hat b \leftarrow \hat b + \delta b$', nom)
     box(0.75, 0.21, 0.42, 0.15, 'Reset',
         r'X $\leftarrow$ 0' '\n' r'P keeps the information', err)
 
@@ -646,28 +641,28 @@ def check_so3_maps():
 
 
 def check_reference_directions(setup):
-    '''Compare R^T r with the noise-free sensor directions at four non-zero attitudes.'''
+    '''Compare WB^T r with the noise-free sensor directions at four non-zero attitudes.'''
     max_err = 0.0
     for phi, theta, psi in np.deg2rad([(30, 0, 0), (0, 25, 0), (0, 0, 40), (20, -15, 50)]):
-        R_, acc_, mag_ = _ideal_directions(setup.ekf_cfg, setup.g, phi, theta, psi)
-        max_err = max(max_err, np.linalg.norm(R_.T @ setup.gRef - acc_), np.linalg.norm(R_.T @ setup.mRef - mag_))
+        WB_, acc_, mag_ = _ideal_directions(setup.ekf_cfg, setup.g, phi, theta, psi)
+        max_err = max(max_err, np.linalg.norm(WB_.T @ setup.gRef - acc_), np.linalg.norm(WB_.T @ setup.mRef - mag_))
     print("gRef =", np.round(setup.gRef, 4), "   mRef =", np.round(setup.mRef, 4))
-    print(f"max |R^T r - measured| over the test attitudes: {max_err:.1e}")
+    print(f"max |WB^T r - measured| over the test attitudes: {max_err:.1e}")
 
 
 def check_truth_model(run):
-    '''Largest roll and pitch of the flight, and the plant's R against SO(3) integration of its body rates.'''
+    '''Largest roll and pitch of the flight, and the plant's WB against SO(3) integration of its body rates.'''
     q = run.quad
     max_roll = np.rad2deg(np.abs(q.data('phi')[1]).max())
     max_pitch = np.rad2deg(np.abs(q.data('theta')[1]).max())
-    # integrate R_dot = R [w]x from the stored true body rates (trapezoidal rate over each step)
+    # integrate WB_dot = WB [w]x from the stored true body rates (trapezoidal rate over each step)
     w = np.column_stack([q.data(v)[1] for v in ('p', 'q', 'r')])
-    R_int, dev = run.Rtrue[0].copy(), 0.0
+    WB_int, dev = run.WB_true[0].copy(), 0.0
     for k in range(1, len(w)):
-        R_int = R_int @ expSO3(0.5 * (w[k-1] + w[k]) * run.setup.dt)
-        dev = max(dev, geodesic_deg(run.Rtrue[k], R_int))
+        WB_int = WB_int @ expSO3(0.5 * (w[k-1] + w[k]) * run.setup.dt)
+        dev = max(dev, geodesic_deg(run.WB_true[k], WB_int))
     print(f"max |roll| = {max_roll:.2f} deg,  max |pitch| = {max_pitch:.2f} deg")
-    print(f"max angle between the plant's R (from its Euler angles) and R integrated on SO(3): "
+    print(f"max angle between the plant's WB (from its Euler angles) and WB integrated on SO(3): "
           f"{dev:.4f} deg")
 
 

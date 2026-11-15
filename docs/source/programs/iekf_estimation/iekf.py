@@ -146,7 +146,7 @@ class iekf(kalman):
     so the estimation error is NOT a subtraction. It is defined through
     the group action, as a body-frame ("left-invariant") error:
 
-    ``R_true = R_hat @ expSO3(delta)``  =>  ``delta = logSO3(R_hat.T @ R_true)``
+    ``WB_true = WB_hat @ expSO3(delta)``  =>  ``delta = logSO3(WB_hat.T @ WB_true)``
 
     ``delta`` lives in the Lie algebra so(3) ~ R^3, which *is* a vector
     space -- that is where the linear Kalman machinery in the parent
@@ -162,27 +162,27 @@ class iekf(kalman):
     IMPLEMENTATION PATTERN -- error-state reset
     --------------------------------------------
     Because the parent ``kalman`` class only knows how to add a state
-    vector linearly, the *nominal* state (the rotation ``self.ROT``, and
+    vector linearly, the *nominal* state (the rotation ``self.WB``, and
     optionally the gyro bias ``self.b``) is kept as a plain attribute on
     this object, separate from ``self.X``. ``self.X`` is the
     Lie-algebra error state, always zero-mean:
 
-    * ``predict()`` advances ``self.ROT`` on the group directly
-      (``self.ROT = self.ROT @ expSO3(omega_hat * dt)``), sets the
+    * ``predict()`` advances ``self.WB`` on the group directly
+      (``self.WB = self.WB @ expSO3(omega_hat * dt)``), sets the
       Jacobian ``self.F`` for this step, then calls
       ``super().predict(Q=Q)`` so the parent grows ``self.P`` only --
       ``self.X`` stays at zero because ``F @ 0 == 0``.
     * ``update()`` sets ``self.H`` for this measurement, calls
       ``super().update(innov=..., R=...)`` so the parent computes the
       Kalman gain and updates ``self.X`` and ``self.P``, then *injects*
-      the resulting error state into ``self.ROT`` / ``self.b`` via the
+      the resulting error state into ``self.WB`` / ``self.b`` via the
       exponential map and resets ``self.X`` back to zero.
 
-    NOTE ON THE NAME ``self.ROT``: the parent ``kalman`` class already
-    uses ``self.R`` for the measurement-noise covariance (see its `R`
-    constructor argument, used throughout ``ekf.py``), so the attitude
-    rotation matrix is deliberately kept on a differently-named
-    attribute here to avoid silently clobbering it.
+    NOTE ON THE NAME ``self.WB``: the attitude is the world-from-body
+    rotation matrix [WB], named with the c4dynamics two-letter
+    convention (as ``rigidbody.RB`` / ``rigidbody.BR``). It is distinct
+    from the parent ``kalman``'s ``self.R``, the measurement-noise
+    covariance.
 
     This is exactly the same kind of accommodation
     :class:`ekf <c4dynamics.filters.ekf.ekf>` makes for a nonlinear
@@ -192,9 +192,9 @@ class iekf(kalman):
 
     Parameters
     ----------
-    R0 : np.ndarray, optional
+    WB0 : np.ndarray, optional
         Initial attitude estimate, a 3x3 rotation matrix (body -> world),
-        stored on ``self.ROT`` (not ``self.R`` -- see the note above).
+        stored on ``self.WB`` (see the note above).
         Defaults to the identity.
     b0 : np.ndarray, optional
         Initial gyro bias estimate (3,). Defaults to zero.
@@ -241,12 +241,12 @@ class iekf(kalman):
     .. code::
 
       >>> filt = iekf(P0 = 1.0, estimate_bias = False)
-      >>> filt.ROT = expSO3(np.array([0.1, 0.0, 0.0]))   # 5.7 deg roll error
+      >>> filt.WB = expSO3(np.array([0.1, 0.0, 0.0]))   # 5.7 deg roll error
       >>> gRef = np.array([0.0, 0.0, -1.0])
       >>> for _ in range(50):
       ...     filt.predict(gyro = np.zeros(3), dt = 0.01)
       ...     _ = filt.update(y = gRef, ref = gRef, Rmeas = 0.01 * np.eye(3))
-      >>> bool(np.linalg.norm(logSO3(filt.ROT)) < 0.01)   # error below 0.6 deg
+      >>> bool(np.linalg.norm(logSO3(filt.WB)) < 0.01)   # error below 0.6 deg
       True
 
     See Also
@@ -256,7 +256,7 @@ class iekf(kalman):
 
     def __init__(
         self,
-        R0: Optional[np.ndarray] = None,
+        WB0: Optional[np.ndarray] = None,
         b0: Optional[np.ndarray] = None,
         estimate_bias: bool = True,
         P0=1.0,
@@ -264,7 +264,7 @@ class iekf(kalman):
         sigmaBias: float = 1e-3,
         P_jitter: Optional[float] = None,
     ):
-        self.ROT = np.eye(3) if R0 is None else np.array(R0, dtype=float, copy=True)
+        self.WB = np.eye(3) if WB0 is None else np.array(WB0, dtype=float, copy=True)
         self.b = np.zeros(3) if b0 is None else np.array(b0, dtype=float).ravel().copy()
 
         self._estimateBias = bool(estimate_bias)
@@ -301,13 +301,13 @@ class iekf(kalman):
         Store the estimate.
 
         The error state ``X`` is reset to zero after every update, so the
-        estimate itself lives in the nominal state ``ROT``, ``b``. Besides
+        estimate itself lives in the nominal state ``WB``, ``b``. Besides
         what :meth:`kalman.store <c4dynamics.filters.kalman.kalman.store>`
         stores (``X`` and the diagonal of ``P`` as ``P00``, ``P11``, ...),
         this stores the nominal state as parameters:
 
         * ``att_x``, ``att_y``, ``att_z``: the attitude estimate as a
-          rotation vector, ``logSO3(ROT)`` [rad] (``expSO3`` recovers ``ROT``).
+          rotation vector, ``logSO3(WB)`` [rad] (``expSO3`` recovers ``WB``).
         * ``bias_x``, ``bias_y``, ``bias_z``: the gyro-bias estimate ``b`` [rad/s].
 
         Read them back with :meth:`data`, e.g. ``filt.data('att_x')``.
@@ -318,17 +318,17 @@ class iekf(kalman):
             Time stamp. Default -1.
         """
         super().store(t)
-        self.att_x, self.att_y, self.att_z = logSO3(self.ROT)
+        self.att_x, self.att_y, self.att_z = logSO3(self.WB)
         self.bias_x, self.bias_y, self.bias_z = self.b
         self.storeparams(["att_x", "att_y", "att_z", "bias_x", "bias_y", "bias_z"], t)
 
-    def stored_ROT(self) -> np.ndarray:
+    def stored_WB(self) -> np.ndarray:
         """
         The stored attitude estimates as rotation matrices.
 
         Returns
         -------
-        (t, ROT) : (np.ndarray, np.ndarray)
+        (t, WB) : (np.ndarray, np.ndarray)
             Time stamps (n,) and attitude estimates (n, 3, 3), from the
             ``att_x``, ``att_y``, ``att_z`` parameters stored by :meth:`store`.
         """
@@ -347,7 +347,7 @@ class iekf(kalman):
         """
         Propagate the attitude estimate with a gyro measurement.
 
-        Advances ``self.ROT`` exactly on the group (bias-corrected
+        Advances ``self.WB`` exactly on the group (bias-corrected
         angular rate, exponential integration), then propagates the
         error-state covariance through the (state-independent, hence
         "invariant") transition Jacobian.
@@ -366,7 +366,7 @@ class iekf(kalman):
             this step only. Ignored if `estimate_bias` is `False`.
         """
         om = np.asarray(gyro, dtype=float).ravel() - self.b
-        self.ROT = self.ROT @ expSO3(om * dt)
+        self.WB = self.WB @ expSO3(om * dt)
 
         sg = self._sigmaGyro if sigmaGyro is None else sigmaGyro
         Qg = (sg**2) * np.eye(3)
@@ -412,7 +412,7 @@ class iekf(kalman):
 
         A single-vector measurement of a known world-frame direction
         (accelerometer -> gravity, magnetometer -> magnetic field),
-        following ``y = R.T @ ref + noise``. Call once per available
+        following ``y = WB.T @ ref + noise``. Call once per available
         sensor at each time step (accelerometer, then magnetometer) for
         a sequential update, matching the MATLAB reference
         implementation (``iekfAttitude.m``).
@@ -445,7 +445,7 @@ class iekf(kalman):
             the parent's `update`; see
             :meth:`kalman.update <c4dynamics.filters.kalman.kalman.update>`.
             If the innovation fails the gate, the update is rejected
-            (nothing is injected into `self.ROT`/`self.b`) and this
+            (nothing is injected into `self.WB`/`self.b`) and this
             method returns `None`.
 
         Returns
@@ -462,7 +462,7 @@ class iekf(kalman):
         refDir = np.asarray(ref, dtype=float).ravel()
         refDir = refDir / np.linalg.norm(refDir)
 
-        yhat = self.ROT.T @ refDir
+        yhat = self.WB.T @ refDir
         yMeas = y / nrm
 
         n = self.P.shape[0]
@@ -482,12 +482,12 @@ class iekf(kalman):
             return None
 
         dx = np.asarray(self.X, dtype=float).ravel().copy()
-        self.ROT = self.ROT @ expSO3(dx[0:3])
+        self.WB = self.WB @ expSO3(dx[0:3])
         if self._estimateBias:
             self.b = self.b + dx[3:6]
 
         # Inject-then-reset: the correction has been folded into the
-        # nominal state (R, b); the linear error-state goes back to zero
+        # nominal state (WB, b); the linear error-state goes back to zero
         # so the next predict/update starts from a clean local frame.
         self.X *= 0.0
 
