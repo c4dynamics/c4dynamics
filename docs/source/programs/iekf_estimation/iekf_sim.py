@@ -7,6 +7,10 @@ This module holds what the notebook runs with them:
 * setup: ``reference_directions``, ``filter_setup``, ``filter_pair``
 * the flight: ``fly`` (truth-fed cascade-PID figure-8, four filters on the same samples)
 * experiments: ``replay``, ``monte_carlo``, ``gravity_only``
+
+Histories are kept with the ``c4dynamics`` state mechanism: the plant, the
+sensors and the filters ``store()`` / ``storeparams()`` during a run, and
+everything after the run reads them back with ``data()``.
 * results: ``convergence_time``, ``convergence_table``, ``mc_table``
 * figures: ``plot_iekf_cycle``, ``plot_convergence``, ``plot_monte_carlo``,
   ``plot_tracking``, ``plot_bias``, ``plot_nees``
@@ -162,9 +166,27 @@ class filter_pair:
         if z_gps is not None:
             e.update_gps(z_gps)
 
-    def errors(self, R_true):
-        '''Geodesic attitude errors [deg] of the Euler-angle EKF and the IEKF.'''
-        return geodesic_deg(R_true, euler_R(self.euler)), geodesic_deg(R_true, self.iekf.ROT)
+    def store(self, t):
+        '''Store both filters' estimates (``e.store``, ``iekf.store``).'''
+        self.euler.store(t)
+        self.iekf.store(t)
+
+    def errors(self, Rtrue):
+        '''Geodesic attitude errors [deg] of the stored estimates against the true attitudes ``Rtrue`` (n, 3, 3).'''
+        RE = stored_euler_R(self.euler)
+        _, RI = self.iekf.stored_ROT()
+        return geodesic_hist(Rtrue[:len(RE)], RE), geodesic_hist(Rtrue[:len(RI)], RI)
+
+
+def stored_euler_R(e):
+    '''Stored attitudes (n, 3, 3) of a state with Euler angles phi, theta, psi (the plant or the Euler-angle EKF).'''
+    phi, theta, psi = (e.data(v)[1] for v in ('phi', 'theta', 'psi'))
+    return np.array([dcm321(a, b, c).T for a, b, c in zip(phi, theta, psi)])
+
+
+def geodesic_hist(R_true, R_est):
+    '''Geodesic attitude error [deg] at each sample, for (n, 3, 3) attitude histories.'''
+    return np.array([geodesic_deg(a, b) for a, b in zip(R_true, R_est)])
 
 
 # =============================================================================
@@ -182,16 +204,22 @@ def fly(config, setup, init_err_deg, init_axis, seed=7):
     each with gates off and on, run on those samples. All four start
     ``init_err_deg`` away from the true attitude, about ``init_axis`` (body frame).
 
-    Returns a namespace with the time axis, the truth, the logged sensor samples
-    (NaN where the magnetometer / GPS had no new sample), the four error histories
-    (``err[name]`` for ``name`` in ``RUN_NAMES``), the gates-off IEKF bias estimate
-    and NEES, and the truth-model check ``R_int_dev``.
+    Everything is recorded with the ``c4dynamics`` state mechanism, ``store()`` /
+    ``storeparams()`` during the run and ``data()`` afterwards:
+
+    * ``run.quad``: the plant (``rigidbody``), its state and the rotor speeds ``w1``..``w4``.
+    * ``run.imu``: the ``imu`` sensor, which stores its own samples (``ax``..``r``).
+    * ``run.mag``, ``run.gps``: the magnetometer and GPS samples, stored only when taken.
+    * ``run.filters[name]``, ``name`` in ``RUN_NAMES``: the four filters; the gates-off
+      IEKF also stores its ``nees``.
+
+    ``run.t``, ``run.Rtrue`` and ``run.err[name]`` (geodesic attitude error [deg])
+    are computed from the stored data after the flight.
     '''
     assert config['quad']['g'] == setup.g, "filter_setup and the vehicle must use the same g"
     traj, dt, tf = config['trajectory'], config['sim']['dt'], config['sim']['tf']
     # the Euler-angle EKF predicts with the vehicle model, at the simulation step
     setup = SimpleNamespace(**vars(setup), config=config, quad=config['quad'], dt=dt)
-    cfg = setup.ekf_cfg
     t_grid = np.arange(0, tf, dt)
     init_axis = np.asarray(init_axis, dtype=float)
 
@@ -204,37 +232,44 @@ def fly(config, setup, init_err_deg, init_axis, seed=7):
     outer_ctrl, mid_ctrl, inner_ctrl, allocator = InitializeControllers(config['controller'], quad)
     Ts_outer, Ts_middle = 1.0 / 50.0, 1.0 / 100.0      # position 50 Hz, attitude 100 Hz, rate 200 Hz
 
-    sensors = _make_sensors(cfg, setup.g, setup.gyro_bias)
+    sensors = _make_sensors(setup.ekf_cfg, setup.g, setup.gyro_bias)
+    # gps and magnetometer are not c4dynamics states (imu is): their samples are kept in plain states
+    mag_samples = c4d.state(mx=0.0, my=0.0, mz=0.0)
+    gps_samples = c4d.state(x=0.0, y=0.0, z=0.0)
     next_sample = {'mag': 0.0, 'gps': 0.0}
 
     def measure(t):
-        axm, aym, azm, pm, qm, rm = sensors.imu.measure(quad, t=t)
+        '''Sample the sensors at time t (the imu stores itself); mag and gps only when a sample is due.'''
+        axm, aym, azm, pm, qm, rm = sensors.imu.measure(quad, t=t, store=True)
         mag = z_gps = None
         if t >= next_sample['mag'] - dt / 2:
             mag = np.asarray(sensors.mag.measure(quad.X))
+            mag_samples.X = mag
+            mag_samples.store(t)
             next_sample['mag'] += setup.mag_decim * dt
         if t >= next_sample['gps'] - dt / 2:
             z_gps = np.asarray(sensors.gps.measure(np.asarray(quad.X)))
+            gps_samples.X = z_gps
+            gps_samples.store(t)
             next_sample['gps'] += setup.gps_decim * dt
         return np.array([pm, qm, rm]), np.array([axm, aym, azm]), mag, z_gps
 
-    L = {k: [] for k in ('t', 'X', 'R', 'w', 'gyro', 'acc', 'mag', 'gps', 'bias', 'nees') + RUN_NAMES}
-
-    def log(t, R_true, rotor_speeds, gyro, acc, mag, z_gps):
-        L['t'].append(t); L['X'].append(np.array(quad.X)); L['R'].append(R_true); L['w'].append(rotor_speeds)
-        L['gyro'].append(gyro); L['acc'].append(acc)
-        L['mag'].append(mag if mag is not None else np.full(3, np.nan))
-        L['gps'].append(z_gps if z_gps is not None else np.full(3, np.nan))
-        for name, (eE, eI) in zip(RUN_NAMES[::2], (pair.errors(R_true), pair_g.errors(R_true))):
-            L[name].append(eE); L[name.replace('Euler EKF', 'IEKF')].append(eI)
-        f = pair.iekf
-        L['bias'].append(f.b.copy())
+    def store(t, rotor_speeds):
+        '''Store the plant, its rotor speeds, the four filters, and the gates-off IEKF NEES.'''
+        quad.store(t)
+        quad.w1, quad.w2, quad.w3, quad.w4 = rotor_speeds
+        quad.storeparams(['w1', 'w2', 'w3', 'w4'], t)
+        pair.store(t)
+        pair_g.store(t)
         # NEES on the TRUE error state (section 5.1): X itself is reset to zero after every update.
+        f = pair.iekf
+        R_true = dcm321(quad.phi, quad.theta, quad.psi).T
         xerr = np.concatenate([logSO3(f.ROT.T @ R_true), setup.gyro_bias - f.b])
         try:
-            L['nees'].append(float(xerr @ np.linalg.solve(f.P, xerr)))
+            f.nees = float(xerr @ np.linalg.solve(f.P, xerr))
         except np.linalg.LinAlgError:
-            L['nees'].append(np.nan)
+            f.nees = np.nan
+        f.storeparams('nees', t)
 
     # --- t = 0: initial truth and first sensor sample ---
     np.random.seed(seed)
@@ -246,10 +281,7 @@ def fly(config, setup, init_err_deg, init_axis, seed=7):
     R0 = R_true @ expSO3(np.deg2rad(init_err_deg) * init_axis)
     pair = filter_pair(setup, R0, quad.X, init_err_deg, gates=False)
     pair_g = filter_pair(setup, R0, quad.X, init_err_deg, gates=True)
-    log(t_grid[0], R_true, rotor_speeds, gyro, acc, mag, z_gps)
-
-    R_int = R_true.copy()          # truth-model check: R integrated from the true body rates
-    R_int_dev = [0.0]
+    store(t_grid[0], rotor_speeds)
 
     psi_d = phi_d = theta_d = 0.0
     p_d = q_d = r_d = 0.0
@@ -259,7 +291,7 @@ def fly(config, setup, init_err_deg, init_axis, seed=7):
 
     for t in t_grid[1:]:
         # 1. control at t_prev from the true state, then advance the plant once to t
-        rs_prev = rotor_speeds      # as logged at t_prev; the Euler EKF predicts with it
+        rs_prev = rotor_speeds      # as stored at t_prev; the Euler EKF predicts with it
         xd, yd, zd = position_reference(t_prev, traj['A'], traj['B'], traj['omega'], traj['z_ref'], t_sim=tf)
         vxd_ff, vyd_ff = velocity_reference(t_prev, traj['A'], traj['B'], traj['omega'], t_sim=tf)
         if ground_contact(quad.z, zd):
@@ -277,62 +309,76 @@ def fly(config, setup, init_err_deg, init_axis, seed=7):
         quad.tau_x, quad.tau_y, quad.tau_z = inner_ctrl.compute(p_d, q_d, r_d, quad, dt)
         rotor_speeds = np.array(allocator.allocate(quad.T, quad.tau_x, quad.tau_y, quad.tau_z))
 
-        w_prev = np.array(quad.X)[9:12]
         sol = solve_ivp(dynamics, [t_prev, t_prev + dt], quad.X, args=(quad, rotor_speeds))
         quad.X = sol.y[:, -1]
         plant_steps += 1
 
-        # 2. the new true state
-        R_true = dcm321(quad.phi, quad.theta, quad.psi).T
-        R_int = R_int @ expSO3(0.5 * (w_prev + np.array(quad.X)[9:12]) * dt)
-        R_int_dev.append(geodesic_deg(R_true, R_int))
-
-        # 3. sensors sampled from it
+        # 2. sensors sampled from the new true state
         gyro, acc, mag, z_gps = measure(t)
 
-        # 4. all four filters, on the same samples
+        # 3. all four filters, on the same samples
         pair.step(t - t_prev, rs_prev, gyro, acc, mag, z_gps)
         pair_g.step(t - t_prev, rs_prev, gyro, acc, mag, z_gps)
 
-        # 5. log
-        log(t, R_true, rotor_speeds, gyro, acc, mag, z_gps)
+        # 4. store
+        store(t, rotor_speeds)
         t_prev = t
 
     run = SimpleNamespace(
         setup=setup, init_err_deg=init_err_deg, init_axis=init_axis, R0=R0,
-        t=np.array(L['t']), Xtrue=np.array(L['X']), Rtrue=np.stack(L['R'], axis=2),
-        w_hist=np.array(L['w']).T, gyro=np.array(L['gyro']).T, acc=np.array(L['acc']).T,
-        mag=np.array(L['mag']).T, gps=np.array(L['gps']).T,
-        err={name: np.array(L[name]) for name in RUN_NAMES},
-        bias=np.array(L['bias']).T, nees=np.array(L['nees']),
-        R_int_dev=np.array(R_int_dev), plant_steps=plant_steps)
+        quad=quad, imu=sensors.imu, mag=mag_samples, gps=gps_samples,
+        filters={'Euler EKF, gates off': pair.euler, 'IEKF, gates off': pair.iekf,
+                 'Euler EKF, gates on': pair_g.euler, 'IEKF, gates on': pair_g.iekf},
+        plant_steps=plant_steps)
+    # derived from the stored data
+    run.t = quad.data('t')
+    run.Rtrue = stored_euler_R(quad)
+    eE, eI = pair.errors(run.Rtrue)
+    eEg, eIg = pair_g.errors(run.Rtrue)
+    run.err = {'Euler EKF, gates off': eE, 'IEKF, gates off': eI,
+               'Euler EKF, gates on': eEg, 'IEKF, gates on': eIg}
 
     assert plant_steps == len(run.t) - 1, "the plant must advance exactly once per step"
     print(f"Flown and estimated in one pass: {plant_steps} plant steps at {1/dt:.0f} Hz, "
-          f"{np.sum(~np.isnan(run.mag[0]))} magnetometer and {np.sum(~np.isnan(run.gps[0]))} GPS samples.")
+          f"{len(mag_samples.data('t'))} magnetometer and {len(gps_samples.data('t'))} GPS samples.")
     return run
 
 
 # =============================================================================
-# Experiments on the logged flight
+# Experiments on the stored flight
 # =============================================================================
-def replay(run, axis, err_deg, gates, T=10.0):
-    '''Re-run both filters on the logged samples of ``run``, from a new initial error.
+def stored_samples(run):
+    '''The stored sensor samples and rotor speeds of ``run``, indexed for replay.
 
-    Returns the Euler-angle EKF and IEKF error histories [deg] over the first ``T`` seconds.
+    Returns the gyro and accelerometer samples (n, 3), the rotor speeds (n, 4),
+    and the magnetometer and GPS samples as ``{t: sample}`` (present only at sample times).
     '''
-    t, Rtrue = run.t, run.Rtrue
+    gyro = np.column_stack([run.imu.data(v)[1] for v in ('p', 'q', 'r')])
+    acc = np.column_stack([run.imu.data(v)[1] for v in ('ax', 'ay', 'az')])
+    w = np.column_stack([run.quad.data(v)[1] for v in ('w1', 'w2', 'w3', 'w4')])
+    mag = {t: x for t, *x in run.mag.data()}
+    gps = {t: x for t, *x in run.gps.data()}
+    return gyro, acc, w, mag, gps
+
+
+def replay(run, axis, err_deg, gates, T=10.0):
+    '''Re-run both filters on the stored samples of ``run``, from a new initial error.
+
+    The filters store their estimates as they go; returns the ``filter_pair``
+    (``pair.errors(run.Rtrue)`` gives the error histories over the first ``T`` seconds).
+    '''
+    t = run.t
     n = int(np.searchsorted(t, T, side='right'))
-    R0 = Rtrue[:, :, 0] @ expSO3(np.deg2rad(err_deg) * np.asarray(axis, dtype=float))
-    pair = filter_pair(run.setup, R0, run.Xtrue[0], err_deg, gates)
-    eE, eI = np.empty(n), np.empty(n)
-    eE[0], eI[0] = pair.errors(Rtrue[:, :, 0])
+    gyro, acc, w, mag, gps = stored_samples(run)
+    R0 = run.Rtrue[0] @ expSO3(np.deg2rad(err_deg) * np.asarray(axis, dtype=float))
+    pair = filter_pair(run.setup, R0, run.quad.data()[0, 1:], err_deg, gates)
+    pair.store(t[0])
     for k in range(1, n):
-        mag = None if np.isnan(run.mag[0, k]) else run.mag[:, k]
-        z_gps = None if np.isnan(run.gps[0, k]) else run.gps[:, k]
-        pair.step(t[k] - t[k-1], run.w_hist[:, k-1], run.gyro[:, k], run.acc[:, k], mag, z_gps)
-        eE[k], eI[k] = pair.errors(Rtrue[:, :, k])
-    return eE, eI
+        z_mag, z_gps = mag.get(t[k]), gps.get(t[k])
+        pair.step(t[k] - t[k-1], w[k-1], gyro[k], acc[k],
+                  None if z_mag is None else np.array(z_mag), None if z_gps is None else np.array(z_gps))
+        pair.store(t[k])
+    return pair
 
 
 def convergence_time(err, t_axis, thresh=5.0):
@@ -361,11 +407,11 @@ def monte_carlo(run, sweeps, n_random_axes=5, seed=3, T=10.0):
         for err_deg in angles:
             res = {'tE': [], 'tI': [], 'fE': [], 'fI': [], 'pitch0': []}
             for ax_ in axes:
-                eE, eI = replay(run, ax_, err_deg, gates, T)
+                eE, eI = replay(run, ax_, err_deg, gates, T).errors(run.Rtrue)
                 tt = run.t[:len(eE)]
                 res['tE'].append(convergence_time(eE, tt)); res['tI'].append(convergence_time(eI, tt))
                 res['fE'].append(eE[-1]);                  res['fI'].append(eI[-1])
-                R0 = run.Rtrue[:, :, 0] @ expSO3(np.deg2rad(err_deg) * ax_)
+                R0 = run.Rtrue[0] @ expSO3(np.deg2rad(err_deg) * ax_)
                 res['pitch0'].append(dcm321euler(R0.T)[1])
             mc[(gates, err_deg)] = res
     return mc
@@ -375,21 +421,23 @@ def gravity_only(run, seed=11):
     '''Gates-off IEKF replayed with a gravity-only accelerometer (no vehicle acceleration).
 
     The accelerometer reads R_true^T g_ref g plus the same sensor noise;
-    gyro and magnetometer samples are the logged ones. Returns the error history [deg].
+    gyro and magnetometer samples are the stored ones. The filter stores its
+    estimates; returns its attitude-error history [deg].
     '''
     s, t, Rtrue = run.setup, run.t, run.Rtrue
+    gyro, _, _, mag, _ = stored_samples(run)
     rng = np.random.default_rng(seed)
     f = iekf(R0=run.R0, b0=np.zeros(3), P0=P0block(run.init_err_deg, s.sigma_b0),
              sigmaGyro=s.ekf_cfg['gyro_std'], sigmaBias=s.sigma_bias)
-    err = np.empty(len(t)); err[0] = geodesic_deg(Rtrue[:, :, 0], f.ROT)
+    f.store(t[0])
     for k in range(1, len(t)):
-        acc = Rtrue[:, :, k].T @ s.gRef * s.g + rng.normal(0, s.ekf_cfg['acc_std'], 3)
-        f.predict(gyro=run.gyro[:, k], dt=t[k] - t[k-1])
+        acc = Rtrue[k].T @ s.gRef * s.g + rng.normal(0, s.ekf_cfg['acc_std'], 3)
+        f.predict(gyro=gyro[k], dt=t[k] - t[k-1])
         f.update(y=acc, ref=s.gRef, Rmeas=s.Racc, adaptive=True, tol=0.05, nominalNorm=s.g)
-        if not np.isnan(run.mag[0, k]):
-            f.update(y=run.mag[:, k], ref=s.mRef, Rmeas=s.Rmag)
-        err[k] = geodesic_deg(Rtrue[:, :, k], f.ROT)
-    return err
+        if t[k] in mag:
+            f.update(y=np.array(mag[t[k]]), ref=s.mRef, Rmeas=s.Rmag)
+        f.store(t[k])
+    return geodesic_hist(Rtrue, f.stored_ROT()[1])
 
 
 # =============================================================================
@@ -547,7 +595,9 @@ def plot_tracking(run, err_go, t_cruise=8.0):
 
 def plot_bias(run, t_cruise=8.0):
     '''Figure 5: IEKF gyro-bias estimate against the true bias.'''
-    t, b, b_true = run.t, run.bias, run.setup.gyro_bias
+    f, b_true = run.filters['IEKF, gates off'], run.setup.gyro_bias
+    t = f.data('bias_x')[0]
+    b = np.array([f.data(v)[1] for v in ('bias_x', 'bias_y', 'bias_z')])
     fig, ax = plt.subplots(figsize=(8.5, 4.5), dpi=130)
     for i, (lab, col) in enumerate(zip(['b_x', 'b_y', 'b_z'], [IEKF_COLOR, EULER_COLOR, '#2e8b57'])):
         ax.plot(t, np.rad2deg(b[i]), color=col, lw=1.3, label=lab)
@@ -565,7 +615,7 @@ def plot_bias(run, t_cruise=8.0):
 
 def plot_nees(run, t_cruise=8.0):
     '''Figure 6: NEES of the gates-off IEKF over the full flight.'''
-    t, nees = run.t, run.nees
+    t, nees = run.filters['IEKF, gates off'].data('nees')
     fig, ax = plt.subplots(figsize=(8.5, 4.0), dpi=130)
     ax.semilogy(t, nees, color=IEKF_COLOR, lw=0.9)
     ax.axhline(6, color='0.4', ls='--', lw=1.2, label='ideal (n=6)')
@@ -597,15 +647,23 @@ def check_reference_directions(setup):
 
 def check_truth_model(run):
     '''Largest roll and pitch of the flight, and the plant's R against SO(3) integration of its body rates.'''
-    max_roll, max_pitch = np.rad2deg(np.abs(run.Xtrue[:, 6:8]).max(axis=0))
+    q = run.quad
+    max_roll = np.rad2deg(np.abs(q.data('phi')[1]).max())
+    max_pitch = np.rad2deg(np.abs(q.data('theta')[1]).max())
+    # integrate R_dot = R [w]x from the stored true body rates (trapezoidal rate over each step)
+    w = np.column_stack([q.data(v)[1] for v in ('p', 'q', 'r')])
+    R_int, dev = run.Rtrue[0].copy(), 0.0
+    for k in range(1, len(w)):
+        R_int = R_int @ expSO3(0.5 * (w[k-1] + w[k]) * run.setup.dt)
+        dev = max(dev, geodesic_deg(run.Rtrue[k], R_int))
     print(f"max |roll| = {max_roll:.2f} deg,  max |pitch| = {max_pitch:.2f} deg")
     print(f"max angle between the plant's R (from its Euler angles) and R integrated on SO(3): "
-          f"{run.R_int_dev.max():.4f} deg")
+          f"{dev:.4f} deg")
 
 
 def check_replay(run, T=2.0):
-    '''The replay of the logged samples must reproduce the main loop (gates off).'''
-    eE, eI = replay(run, run.init_axis, run.init_err_deg, False, T)
+    '''The replay of the stored samples must reproduce the main loop (gates off).'''
+    eE, eI = replay(run, run.init_axis, run.init_err_deg, False, T).errors(run.Rtrue)
     assert np.allclose(eE, run.err['Euler EKF, gates off'][:len(eE)])
     assert np.allclose(eI, run.err['IEKF, gates off'][:len(eI)])
     print(f"replay reproduces the main loop over the first {T:.0f} s: OK")

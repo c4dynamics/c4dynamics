@@ -296,6 +296,47 @@ class iekf(kalman):
         super().__init__(X, F, H, P0=P0, P_jitter=P_jitter)
 
     # ------------------------------------------------------------------
+    def store(self, t: float = -1):
+        """
+        Store the estimate.
+
+        The error state ``X`` is reset to zero after every update, so the
+        estimate itself lives in the nominal state ``ROT``, ``b``. Besides
+        what :meth:`kalman.store <c4dynamics.filters.kalman.kalman.store>`
+        stores (``X`` and the diagonal of ``P`` as ``P00``, ``P11``, ...),
+        this stores the nominal state as parameters:
+
+        * ``att_x``, ``att_y``, ``att_z``: the attitude estimate as a
+          rotation vector, ``logSO3(ROT)`` [rad] (``expSO3`` recovers ``ROT``).
+        * ``bias_x``, ``bias_y``, ``bias_z``: the gyro-bias estimate ``b`` [rad/s].
+
+        Read them back with :meth:`data`, e.g. ``filt.data('att_x')``.
+
+        Parameters
+        ----------
+        t : float, optional
+            Time stamp. Default -1.
+        """
+        super().store(t)
+        self.att_x, self.att_y, self.att_z = logSO3(self.ROT)
+        self.bias_x, self.bias_y, self.bias_z = self.b
+        self.storeparams(["att_x", "att_y", "att_z", "bias_x", "bias_y", "bias_z"], t)
+
+    def stored_ROT(self) -> np.ndarray:
+        """
+        The stored attitude estimates as rotation matrices.
+
+        Returns
+        -------
+        (t, ROT) : (np.ndarray, np.ndarray)
+            Time stamps (n,) and attitude estimates (n, 3, 3), from the
+            ``att_x``, ``att_y``, ``att_z`` parameters stored by :meth:`store`.
+        """
+        t, ax = self.data("att_x")
+        rotvec = np.column_stack([ax, self.data("att_y")[1], self.data("att_z")[1]])
+        return t, np.array([expSO3(v) for v in rotvec])
+
+    # ------------------------------------------------------------------
     def predict(
         self,
         gyro: np.ndarray,
