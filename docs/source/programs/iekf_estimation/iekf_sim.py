@@ -208,8 +208,9 @@ def fly(config, setup, init_err_deg, init_axis, seed=7):
     ``storeparams()`` during the run and ``data()`` afterwards:
 
     * ``run.quad``: the plant (``rigidbody``), its state and the rotor speeds ``w1``..``w4``.
-    * ``run.imu``: the ``imu`` sensor, which stores its own samples (``ax``..``r``).
-    * ``run.mag``, ``run.gps``: the magnetometer and GPS samples, stored only when taken.
+    * ``run.imu``, ``run.mag``, ``run.gps``: the sensors, which store their own samples
+      (``ax``..``r``; ``mx``, ``my``, ``mz``; ``x``, ``y``, ``z``), magnetometer and GPS
+      only when a sample is taken.
     * ``run.filters[name]``, ``name`` in ``RUN_NAMES``: the four filters; the gates-off
       IEKF also stores its ``nees``.
 
@@ -233,24 +234,17 @@ def fly(config, setup, init_err_deg, init_axis, seed=7):
     Ts_outer, Ts_middle = 1.0 / 50.0, 1.0 / 100.0      # position 50 Hz, attitude 100 Hz, rate 200 Hz
 
     sensors = _make_sensors(setup.ekf_cfg, setup.g, setup.gyro_bias)
-    # gps and magnetometer are not c4dynamics states (imu is): their samples are kept in plain states
-    mag_samples = c4d.state(mx=0.0, my=0.0, mz=0.0)
-    gps_samples = c4d.state(x=0.0, y=0.0, z=0.0)
     next_sample = {'mag': 0.0, 'gps': 0.0}
 
     def measure(t):
-        '''Sample the sensors at time t (the imu stores itself); mag and gps only when a sample is due.'''
+        '''Sample and store the sensors at time t; magnetometer and GPS only when a sample is due.'''
         axm, aym, azm, pm, qm, rm = sensors.imu.measure(quad, t=t, store=True)
         mag = z_gps = None
         if t >= next_sample['mag'] - dt / 2:
-            mag = np.asarray(sensors.mag.measure(quad.X))
-            mag_samples.X = mag
-            mag_samples.store(t)
+            mag = np.asarray(sensors.mag.measure(quad.X, t=t, store=True))
             next_sample['mag'] += setup.mag_decim * dt
         if t >= next_sample['gps'] - dt / 2:
-            z_gps = np.asarray(sensors.gps.measure(np.asarray(quad.X)))
-            gps_samples.X = z_gps
-            gps_samples.store(t)
+            z_gps = np.asarray(sensors.gps.measure(np.asarray(quad.X), t=t, store=True))
             next_sample['gps'] += setup.gps_decim * dt
         return np.array([pm, qm, rm]), np.array([axm, aym, azm]), mag, z_gps
 
@@ -326,7 +320,7 @@ def fly(config, setup, init_err_deg, init_axis, seed=7):
 
     run = SimpleNamespace(
         setup=setup, init_err_deg=init_err_deg, init_axis=init_axis, R0=R0,
-        quad=quad, imu=sensors.imu, mag=mag_samples, gps=gps_samples,
+        quad=quad, imu=sensors.imu, mag=sensors.mag, gps=sensors.gps,
         filters={'Euler EKF, gates off': pair.euler, 'IEKF, gates off': pair.iekf,
                  'Euler EKF, gates on': pair_g.euler, 'IEKF, gates on': pair_g.iekf},
         plant_steps=plant_steps)
@@ -340,7 +334,7 @@ def fly(config, setup, init_err_deg, init_axis, seed=7):
 
     assert plant_steps == len(run.t) - 1, "the plant must advance exactly once per step"
     print(f"Flown and estimated in one pass: {plant_steps} plant steps at {1/dt:.0f} Hz, "
-          f"{len(mag_samples.data('t'))} magnetometer and {len(gps_samples.data('t'))} GPS samples.")
+          f"{len(run.mag.data('t'))} magnetometer and {len(run.gps.data('t'))} GPS samples.")
     return run
 
 
