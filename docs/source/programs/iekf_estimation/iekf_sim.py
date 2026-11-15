@@ -512,9 +512,9 @@ def plot_iekf_cycle():
 
     box(0.25, 0.80, 0.42, 0.15, 'Predict (gyro = input)',
         r'$\hat\omega = \omega_{meas} - \hat b$' '\n'
-        r'$\hat{[WB]} \leftarrow \hat{[WB]} \cdot \exp(\hat\omega \cdot \Delta t)$,  $\hat b \leftarrow \hat b$', nom)
+        r'$\hat{[W\!B]} \leftarrow \hat{[W\!B]} \cdot \exp(\hat\omega \cdot \Delta t)$,  $\hat b \leftarrow \hat b$', nom)
     box(0.75, 0.80, 0.42, 0.15, 'Predict',
-        r'$F = [[\exp(-\hat\omega \cdot \Delta t),\ -I \cdot \Delta t],\ [0,\ I]]$  (no $\hat{[WB]}$)' '\n'
+        r'$F = [[\exp(-\hat\omega \cdot \Delta t),\ -I \cdot \Delta t],\ [0,\ I]]$  (no $\hat{[W\!B]}$)' '\n'
         r'$P \leftarrow F \cdot P \cdot F^T + Q$,   X stays 0', err)
     box(0.25, 0.52, 0.42, 0.17, 'Predicted measurement',
         r'$y = y_{raw}/\|y_{raw}\|$  (accel, mag)' '\n'
@@ -523,7 +523,7 @@ def plot_iekf_cycle():
         r'$H = [\,[\hat y]_\times\ \ 0\,]$,  $K = P \cdot H^T \cdot (H \cdot P \cdot H^T+R_{meas})^{-1}$' '\n'
         r'X = $K \cdot (y-\hat y)$  (optional NIS gate)' '\n' r'$P \leftarrow$ Joseph form', err)
     box(0.25, 0.21, 0.42, 0.15, 'Inject',
-        r'$\hat{[WB]} \leftarrow \hat{[WB]} \cdot \exp(\delta\theta)$' '\n' r'$\hat b \leftarrow \hat b + \delta b$', nom)
+        r'$\hat{[W\!B]} \leftarrow \hat{[W\!B]} \cdot \exp(\delta\theta)$' '\n' r'$\hat b \leftarrow \hat b + \delta b$', nom)
     box(0.75, 0.21, 0.42, 0.15, 'Reset',
         r'X $\leftarrow$ 0' '\n' r'P keeps the information', err)
 

@@ -64,7 +64,21 @@ local function separate_scripts(s)
   return table.concat(out)
 end
 
+-- Pandoc's Typst writer also rounds math spacing to whole ems: the negative
+-- thin space \! (-1/6 em, used in [W\!B] to close the gap the italic W
+-- leaves) comes out as #h(-1em), and the letters overlap. Formulas that
+-- contain \! are written to Typst here, the spacing is corrected, and the
+-- result is passed on as raw Typst.
+local function fix_negative_thin_space(el)
+  local typ = pandoc.write(pandoc.Pandoc({ pandoc.Plain({ el }) }), "typst")
+  typ = typ:gsub("%s+$", ""):gsub("#h%(%-1em%)", "#h(-0.1667em)")
+  return pandoc.RawInline("typst", typ)
+end
+
 function Math(el)
   el.text = separate_scripts(el.text)
+  if el.text:find("\\!", 1, true) then
+    return fix_negative_thin_space(el)
+  end
   return el
 end
