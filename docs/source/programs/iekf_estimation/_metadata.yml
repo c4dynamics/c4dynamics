@@ -1,0 +1,104 @@
+# Quarto folder-level metadata (ignored by Sphinx/nbsphinx).
+# Tunes the Typst/PDF render of the notebooks here.
+filters:
+  - typst-scripts.lua       # sub/superscripts -> valid Typst math (see the file)
+  - internal-links.lua      # TOC anchor links -> plain text
+  - center-images.lua       # center the figure outputs
+format:
+  typst:
+    fontsize: 14pt          # body text (Quarto default is 11pt)
+    include-in-header:
+      text: |
+        // The appendices (A: Checks, B: Glossary) each start a fresh page in
+        // the PDF -- kept here instead of a {{< pagebreak >}} shortcode in the
+        // notebook so the source stays free of Quarto-only markup that would
+        // otherwise show up as literal text on GitHub, in Jupyter/VS Code
+        // previews, and in the nbsphinx-built HTML docs.
+
+        #let heading-plain-text(it) = {
+          if type(it) == str { it }
+          else if it == none { "" }
+          else if it.has("children") { it.children.map(heading-plain-text).join("") }
+          else if it.has("text") { it.text }
+          else if it.has("body") { heading-plain-text(it.body) }
+          else { "" }
+        }
+        #show heading.where(level: 1): it => {
+          if heading-plain-text(it.body).trim().starts-with("Appendix") {
+            pagebreak(weak: true)
+          }
+          set text(size: 2.5em)
+          it
+        }
+        #show heading.where(level: 2): set text(size: 2em)
+        #show heading.where(level: 3): set text(size: 1.25em)
+        #show heading.where(level: 4): set text(size: 1.1em)
+        #show heading: set text(hyphenate: false)
+
+        // Code cells and their printed output: Quarto renders them through
+        // Skylighting(), one inline raw per token. This redefinition (the
+        // header comes after Quarto's own) keeps them unjustified and shrinks
+        // a block's font just enough for its longest line to fit the width,
+        // so printed tables keep their columns instead of wrapping.
+        #let plain-text(it) = {
+          if type(it) == str { it }
+          else if it == none { "" }
+          else if it.has("children") { ("", ..it.children.map(plain-text)).join("") }
+          else if it.has("text") { it.text }
+          else if it.has("child") { plain-text(it.child) }
+          else if it.has("body") { plain-text(it.body) }
+          else { "" }
+        }
+        #let Skylighting(fill: none, number: false, start: 1, sourcelines) = layout(size => {
+          let n = calc.max(1, ..sourcelines.map(ln => plain-text(ln).clusters().len()))
+          let scale = calc.min(1.0, (size.width - 16pt) / measure(raw("0" * n)).width)
+          set text(size: scale * 1em)
+          set par(justify: false)
+          let blocks = []
+          for ln in sourcelines { blocks = blocks + ln + raw("\n") }
+          block(fill: rgb("#f1f3f5"), width: 100%, inset: 8pt, radius: 2pt, blocks)
+        })
+        // Short inline code in the text stays on one line instead of being
+        // stretched by the justification.
+        #show raw.where(block: false): it => {
+          if it.text.clusters().len() <= 30 and not it.text.contains("\n") { box(it) } else { it }
+        }
+        // Table cells are narrow: smaller, ragged-right text reads better.
+        #show table: set par(justify: false)
+        #show table: set text(size: 0.85em)
+
+        // header and footer
+        #set page(
+          header: [
+            #align(right)[
+            #grid(
+                columns: (auto, auto),
+                column-gutter: 4pt,
+                align: (right, horizon),
+                image("c4dlogo.svg", height: 16pt),
+                text(size: 9pt, weight: "bold")[C4DYNAMICS],
+              )
+            ]
+          ],
+          footer: [
+
+            #line(length: 100%, stroke: 0.5pt)
+            #grid(
+              columns: (auto, 1fr),
+              column-gutter: 10pt,
+              context [
+                #text(size: 9pt)[#counter(page).display()]
+              ],
+              [
+                #align(right)[
+                  #text(size: 8pt)[The Python framework for state-space]
+                  #linebreak()
+                  #text(size: 8pt)[modeling and algorithm development]
+                ]
+              ],
+            )
+
+
+
+          ]
+        )
