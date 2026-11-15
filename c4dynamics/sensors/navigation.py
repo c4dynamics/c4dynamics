@@ -49,13 +49,20 @@ import numpy as np
 import c4dynamics as c4d
 
 
-class gps:
+class gps(c4d.state):
     """
     GPS receiver.
 
     The :class:`gps` class models a GPS receiver that measures the inertial
     position of a vehicle in terms of ``[x, y, z]``.  The measurement is
     affected by a constant bias and sample-to-sample white Gaussian noise.
+
+    A `gps` instance is
+    a :class:`state <c4dynamics.states.state.state>` whose state
+    vector is the last measured sample, ``X = [x, y, z]``. This
+    gives `gps` the :meth:`store() <c4dynamics.states.state.state.store>`
+    and :meth:`data() <c4dynamics.states.state.state.data>` methods for free
+    (:meth:`measure` uses `store` internally when ``store=True``).
 
 
     Parameters
@@ -260,24 +267,33 @@ class gps:
     """
 
     def __init__(self, noise_std=0.5, bias=None, isideal=False):
+        super().__init__(x=0.0, y=0.0, z=0.0)
         self.noise_std = noise_std
         self.bias = np.zeros(3) if bias is None else np.asarray(bias, float)
         if isideal:
             self.noise_std = 0.0
             self.bias = np.zeros(3)
 
-    def measure(self, x_true):
+    def measure(self, x_true, t=-1, store=False):
         """
         Measure inertial position.
 
         The method extracts the first three elements of ``x_true`` and adds
         the GPS bias and a zero-mean Gaussian noise sample to each coordinate.
 
+        The sample becomes the state vector ``X = [x, y, z]``. If
+        `store = True`, the method also stores it along with a timestamp
+        (`t = -1` by default, if not provided otherwise).
+
         Parameters
         ----------
         x_true : array_like
             True position vector
             ``[x, y, z]`` [m].
+        t : float, optional
+            Timestamp [seconds]. Defaults -1.
+        store : bool, optional
+            A flag indicating whether to store the measured sample. Defaults `False`.
 
         Returns
         -------
@@ -311,8 +327,22 @@ class gps:
             >>> gps_sensor.measure(x) # doctest: +NUMPY_FORMAT
             array([11.  18.  30.5])
 
+        Store the samples of a 1 Hz GPS for later use:
+
+        .. code::
+
+            >>> gps_sensor = c4d.sensors.gps()
+            >>> for t in range(10):
+            ...     _ = gps_sensor.measure(x, t = t, store = True)
+            >>> gps_sensor.data('x')[1].shape
+            (10,)
+
         """
-        return x_true[0:3] + self.bias + np.random.randn(3) * self.noise_std
+        z = x_true[0:3] + self.bias + np.random.randn(3) * self.noise_std
+        self.X = z
+        if store:
+            self.store(t)
+        return z
 
     @staticmethod
     def demo(duration=20.0, dt=0.1, seed=1, show=True):
@@ -826,7 +856,7 @@ class imu(c4d.state):
         return fig
 
 
-class magnetometer:
+class magnetometer(c4d.state):
     """
     Magnetometer — 3-axis geomagnetic field sensor.
 
@@ -835,6 +865,13 @@ class magnetometer:
     **body frame**: a fixed reference field in the navigation frame, rotated
     into the body frame by the true attitude, then corrupted by soft-iron and
     hard-iron distortion and sample-to-sample white Gaussian noise.
+
+    A `magnetometer` instance is
+    a :class:`state <c4dynamics.states.state.state>` whose state
+    vector is the last measured sample, ``X = [mx, my, mz]``. This
+    gives `magnetometer` the :meth:`store() <c4dynamics.states.state.state.store>`
+    and :meth:`data() <c4dynamics.states.state.state.data>` methods for free
+    (:meth:`measure` uses `store` internally when ``store=True``).
 
 
     Parameters
@@ -1101,6 +1138,7 @@ class magnetometer:
     def __init__(self, noise_std=0.02, hard_iron=None, soft_iron=None,
                  field_intensity=1.0, inclination=np.pi / 3, declination=0.0,
                  isideal=False, frame='NED'):
+        super().__init__(mx=0.0, my=0.0, mz=0.0)
         if frame not in ('NED', 'ENU'):
             raise ValueError(f"frame must be 'NED' or 'ENU', got {frame!r}")
         self.frame = frame
@@ -1142,7 +1180,7 @@ class magnetometer:
             return self.field_intensity * np.array([cI * sD, cI * cD, -sI])
         raise ValueError(f"frame must be 'NED' or 'ENU', got {self.frame!r}")
 
-    def measure(self, x_true):
+    def measure(self, x_true, t=-1, store=False):
         """
         Measure the body-frame geomagnetic field.
 
@@ -1151,11 +1189,19 @@ class magnetometer:
         applies the soft-iron matrix, the hard-iron offset and a zero-mean
         Gaussian noise sample per axis.
 
+        The sample becomes the state vector ``X = [mx, my, mz]``. If
+        `store = True`, the method also stores it along with a timestamp
+        (`t = -1` by default, if not provided otherwise).
+
         Parameters
         ----------
         x_true : array_like
             True state vector; only the attitude entries
             ``x_true[6:9]`` (roll, pitch, yaw) are used, [rad].
+        t : float, optional
+            Timestamp [seconds]. Defaults -1.
+        store : bool, optional
+            A flag indicating whether to store the measured sample. Defaults `False`.
 
         Returns
         -------
@@ -1189,13 +1235,26 @@ class magnetometer:
             >>> mag_sensor.measure(x)   # doctest: +NUMPY_FORMAT
             [0.439  -0.24  0.866]
 
+        Store the samples for later use:
+
+        .. code::
+
+            >>> for t in range(10):
+            ...     _ = mag_sensor.measure(x, t = t, store = True)
+            >>> mag_sensor.data('mx')[1].shape
+            (10,)
+
         """
         x_true = np.asarray(x_true, float).ravel()
         phi, theta, psi = x_true[6], x_true[7], x_true[8]
         m_body = c4d.rotmat.dcm321(phi, theta, psi) @ self.mref
-        return (self.soft_iron @ m_body
-                + self.hard_iron
-                + np.random.randn(3) * self.noise_std)
+        z = (self.soft_iron @ m_body
+             + self.hard_iron
+             + np.random.randn(3) * self.noise_std)
+        self.X = z
+        if store:
+            self.store(t)
+        return z
 
     @staticmethod
     def demo(duration=20.0, dt=0.02, seed=1, show=True):

@@ -192,3 +192,7 @@ docs/source/programs/ardupilot_sim/Untitled.png
 .gitignore
 docs/source/programs/pid_cascade/quad_frames.docx
 docs/source/_architecture/body_states2.svg
+docs/source/programs/iekf_estimation/iekf_cycle.drawio
+docs/source/programs/iekf_estimation/iekf.pdf
+docs/source/programs/iekf_estimation/.quarto
+docs/source/programs/iekf_estimation/iekf_files/
